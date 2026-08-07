@@ -42,3 +42,9 @@ oauth-client-*.json
 # generated native folders
 /ios
 /android
+.venv/
+venv/
+__pycache__/
+*.pyc
+.next/
+build/
