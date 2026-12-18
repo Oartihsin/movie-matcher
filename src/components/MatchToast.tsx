@@ -1,10 +1,13 @@
 import { useEffect } from 'react';
 import { StyleSheet, Platform } from 'react-native';
+import * as Haptics from 'expo-haptics';
 import Animated, {
   useSharedValue,
   useAnimatedStyle,
   withTiming,
   withDelay,
+  withSequence,
+  cancelAnimation,
   runOnJS,
 } from 'react-native-reanimated';
 
@@ -18,19 +21,29 @@ export function MatchToast({ movieTitle, onDismiss }: Props) {
   const opacity = useSharedValue(0);
 
   useEffect(() => {
-    // Slide in
-    translateY.value = withTiming(0, { duration: 300 });
-    opacity.value = withTiming(1, { duration: 300 });
+    if (Platform.OS === 'ios') {
+      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+    }
 
-    // Auto-dismiss after 3s
-    translateY.value = withDelay(3000, withTiming(-100, { duration: 300 }));
-    opacity.value = withDelay(
-      3000,
-      withTiming(0, { duration: 300 }, () => {
-        runOnJS(onDismiss)();
-      })
+    translateY.value = withSequence(
+      withTiming(0, { duration: 220 }),
+      withDelay(2500, withTiming(-100, { duration: 220 }))
     );
-  }, []);
+    opacity.value = withSequence(
+      withTiming(1, { duration: 220 }),
+      withDelay(
+        2500,
+        withTiming(0, { duration: 220 }, (finished) => {
+          if (finished) runOnJS(onDismiss)();
+        })
+      )
+    );
+
+    return () => {
+      cancelAnimation(translateY);
+      cancelAnimation(opacity);
+    };
+  }, [onDismiss]);
 
   const animatedStyle = useAnimatedStyle(() => ({
     transform: [{ translateY: translateY.value }],

@@ -1,24 +1,21 @@
-import { StyleSheet, Dimensions, Platform } from 'react-native';
+import { StyleSheet, Platform, useWindowDimensions } from 'react-native';
 import { Image } from 'expo-image';
 import { getPosterUrl } from '../lib/tmdb';
 import type { TMDBMovie } from '../types/tmdb';
-
-const { width } = Dimensions.get('window');
-const CARD_WIDTH = Math.min(width - 48, 382);
-// TMDB posters are 2:3 aspect ratio — preserve full image without cropping
-const CARD_HEIGHT = CARD_WIDTH * 1.5;
 
 interface Props {
   movie: TMDBMovie;
 }
 
 export function MovieCard({ movie }: Props) {
+  const { width } = useWindowDimensions();
+  const cardWidth = Math.min(width - 48, 382);
   if (!movie.poster_path) return null;
 
   return (
     <Image
       source={{ uri: getPosterUrl(movie.poster_path) }}
-      style={styles.poster}
+      style={[styles.poster, { width: cardWidth, height: cardWidth * 1.5 }]}
       contentFit="contain"
       transition={200}
     />
@@ -27,8 +24,6 @@ export function MovieCard({ movie }: Props) {
 
 const styles = StyleSheet.create({
   poster: {
-    width: CARD_WIDTH,
-    height: CARD_HEIGHT,
     borderRadius: 20,
     alignSelf: 'center',
     backgroundColor: '#292524',

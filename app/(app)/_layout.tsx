@@ -1,30 +1,6 @@
-import { useEffect } from 'react';
-import { Stack, useRouter, useSegments } from 'expo-router';
-import { useAuthStore } from '../../src/stores/authStore';
+import { Stack } from 'expo-router';
 
 export default function AppLayout() {
-  const router = useRouter();
-  const segments = useSegments();
-  const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
-  const isProfileComplete = useAuthStore((s) => s.isProfileComplete);
-  const loading = useAuthStore((s) => s.loading);
-
-  useEffect(() => {
-    if (loading) return;
-
-    if (!isAuthenticated) {
-      router.replace('/(auth)/login');
-      return;
-    }
-
-    if (!isProfileComplete) {
-      router.replace('/(auth)/onboarding');
-      return;
-    }
-  }, [isAuthenticated, isProfileComplete, loading]);
-
-  if (loading || !isAuthenticated || !isProfileComplete) return null;
-
   return (
     <Stack
       screenOptions={{

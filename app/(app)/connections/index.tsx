@@ -92,6 +92,8 @@ export default function ConnectionsScreen() {
     if (result.error) {
       setRespondError(result.error);
       setTimeout(() => setRespondError(null), 4000);
+    } else {
+      await fetchMatchCounts();
     }
     setRespondingId(null);
   }

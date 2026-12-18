@@ -1,3 +1,4 @@
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { create } from 'zustand';
 import type { TMDBMovie } from '../types/tmdb';
 import { fetchFeedBatch } from '../lib/tmdb';
@@ -10,152 +11,275 @@ interface PendingSwipe {
   liked: boolean;
 }
 
+export type SwipeResult = 'saved' | 'queued' | 'duplicate';
+
 interface SwipeState {
   movies: TMDBMovie[];
   currentIndex: number;
   feedCycle: number;
   isLoading: boolean;
   loadError: string | null;
+  hasLoaded: boolean;
   likedMovieIds: Set<number>;
   sessionSwipedIds: Set<number>; // optimistic dedup for current session only
   pendingSwipes: PendingSwipe[]; // offline queue — retried on next opportunity
+  isOutboxHydrated: boolean;
   preferredGenres: number[];
   preferredLanguages: string[];
 
-  loadMovies: (cycle?: number, genreIds?: number[], languages?: string[]) => Promise<void>;
+  loadMovies: (cycle?: number, genreIds?: number[], languages?: string[], userId?: string) => Promise<void>;
   setPreferences: (genreIds: number[], languages: string[]) => void;
-  recordSwipe: (userId: string, movieId: number, liked: boolean) => Promise<boolean>;
-  flushPendingSwipes: () => Promise<void>;
+  hydratePendingSwipes: () => Promise<void>;
+  recordSwipe: (userId: string, movieId: number, liked: boolean) => Promise<SwipeResult>;
+  flushPendingSwipes: (userId?: string) => Promise<void>;
   reset: () => void;
 }
 
-export const useSwipeStore = create<SwipeState>((set, get) => ({
-  movies: [],
-  currentIndex: 0,
-  feedCycle: 0,
-  isLoading: false,
-  loadError: null,
-  likedMovieIds: new Set(),
-  sessionSwipedIds: new Set(),
-  pendingSwipes: [],
-  preferredGenres: [],
-  preferredLanguages: [],
+let activeFeedRequest = 0;
+let flushPromise: Promise<void> | null = null;
+let hydrationPromise: Promise<void> | null = null;
+let persistencePromise: Promise<void> = Promise.resolve();
 
-  setPreferences: (genreIds, languages) => {
-    set({ preferredGenres: genreIds, preferredLanguages: languages });
-  },
+const OUTBOX_STORAGE_KEY = 'movie-matcher-swipe-outbox';
 
-  loadMovies: async (cycle, genreIds, languages) => {
-    set({ isLoading: true, loadError: null });
-    try {
-      const { preferredGenres, preferredLanguages, feedCycle, sessionSwipedIds } = get();
-      const genres = genreIds ?? preferredGenres;
-      const langs = languages ?? preferredLanguages;
-      const currentCycle = cycle ?? feedCycle;
+function persistPendingSwipes(queue: PendingSwipe[]): void {
+  persistencePromise = persistencePromise
+    .then(() => AsyncStorage.setItem(OUTBOX_STORAGE_KEY, JSON.stringify(queue)))
+    .catch((err) => {
+      if (__DEV__) console.warn('Failed to persist swipe outbox:', err);
+    });
+}
 
-      const allMovies = await fetchFeedBatch(genres, langs, currentCycle);
-      const allIds = allMovies.map((m) => m.id);
+async function saveSwipe(swipe: PendingSwipe): Promise<boolean> {
+  let allowed = true;
+  let rateLimitFailed = false;
 
-      // Server-side dedup: Postgres filters out already-swiped movies
-      const { data: unswipedIds } = await supabase.rpc('filter_unswiped_movie_ids', {
-        p_movie_ids: allIds,
-      });
-      const unswipedSet = new Set<number>(unswipedIds ?? allIds);
-
-      // Also filter out movies swiped optimistically this session
-      const newMovies = allMovies.filter(
-        (m) => unswipedSet.has(m.id) && !sessionSwipedIds.has(m.id)
-      );
-
-      set((state) => ({
-        movies: currentCycle === 0 ? newMovies : [...state.movies, ...newMovies],
-        feedCycle: currentCycle + 1,
-        isLoading: false,
-      }));
-    } catch (err: any) {
-      set({
-        isLoading: false,
-        loadError: err?.message ?? 'Failed to load movies',
-      });
-    }
-  },
-
-  recordSwipe: async (userId, movieId, liked) => {
-    const state = get();
-
-    // Optimistically advance the card
-    const nextIndex = state.currentIndex + 1;
-    const newLiked = liked
-      ? new Set([...state.likedMovieIds, movieId])
-      : state.likedMovieIds;
-    const newSwiped = new Set([...state.sessionSwipedIds, movieId]);
-
-    set({ currentIndex: nextIndex, likedMovieIds: newLiked, sessionSwipedIds: newSwiped });
-
-    // Prefetch next batch if nearing the end
-    const remaining = state.movies.length - nextIndex;
-    if (remaining <= PREFETCH_THRESHOLD && !state.isLoading) {
-      get().loadMovies();
-    }
-
-    // Flush any pending swipes from previous failures
-    get().flushPendingSwipes();
-
-    // Rate limit: 60 swipes per minute (fail-open: allow swipe if RPC errors)
-    const { data: allowed, error: rlError } = await supabase.rpc('check_rate_limit', {
-      p_user_id: userId,
+  try {
+    const { data, error } = await supabase.rpc('check_rate_limit', {
+      p_user_id: swipe.userId,
       p_action: 'swipe',
       p_max_count: 60,
       p_window_seconds: 60,
     });
-    if (rlError && __DEV__) console.warn('Rate limit check failed:', rlError.message);
-    if (allowed === false && !rlError) return false;
+    allowed = data !== false;
+    rateLimitFailed = !!error;
+    if (error && __DEV__) console.warn('Rate limit check failed:', error.message);
+  } catch (err) {
+    rateLimitFailed = true;
+    if (__DEV__) console.warn('Rate limit check failed:', err);
+  }
 
+  if (!allowed && !rateLimitFailed) return false;
+
+  try {
     const { error } = await supabase
       .from('user_swipes')
       .upsert(
-        { user_id: userId, tmdb_movie_id: movieId, liked },
+        { user_id: swipe.userId, tmdb_movie_id: swipe.movieId, liked: swipe.liked },
         { onConflict: 'user_id,tmdb_movie_id' }
       );
-
-    if (error) {
-      if (__DEV__) console.warn('Swipe upsert failed:', error.message);
-      // Queue for retry when network recovers
-      set((s) => ({
-        pendingSwipes: [...s.pendingSwipes, { userId, movieId, liked }],
-      }));
-      return false;
-    }
-
+    if (error) throw error;
     return true;
-  },
+  } catch (err: any) {
+    if (__DEV__) console.warn('Swipe upsert failed:', err?.message ?? err);
+    return false;
+  }
+}
 
-  flushPendingSwipes: async () => {
-    const { pendingSwipes } = get();
-    if (pendingSwipes.length === 0) return;
+function enqueueSwipe(queue: PendingSwipe[], swipe: PendingSwipe): PendingSwipe[] {
+  const existingIndex = queue.findIndex(
+    (item) => item.userId === swipe.userId && item.movieId === swipe.movieId
+  );
+  if (existingIndex === -1) return [...queue, swipe];
 
-    const remaining: PendingSwipe[] = [];
-    for (const swipe of pendingSwipes) {
-      const { error } = await supabase
-        .from('user_swipes')
-        .upsert(
-          { user_id: swipe.userId, tmdb_movie_id: swipe.movieId, liked: swipe.liked },
-          { onConflict: 'user_id,tmdb_movie_id' }
-        );
-      if (error) remaining.push(swipe);
-    }
-    set({ pendingSwipes: remaining });
-  },
+  return queue.map((item, index) => (index === existingIndex ? swipe : item));
+}
 
-  reset: () =>
-    set({
+export const useSwipeStore = create<SwipeState>((set, get) => ({
       movies: [],
       currentIndex: 0,
       feedCycle: 0,
       isLoading: false,
       loadError: null,
+      hasLoaded: false,
       likedMovieIds: new Set(),
       sessionSwipedIds: new Set(),
       pendingSwipes: [],
-    }),
-}));
+      isOutboxHydrated: false,
+      preferredGenres: [],
+      preferredLanguages: [],
+
+      setPreferences: (genreIds, languages) => {
+        set({ preferredGenres: genreIds, preferredLanguages: languages });
+      },
+
+      hydratePendingSwipes: async () => {
+        if (get().isOutboxHydrated) return;
+        if (hydrationPromise) return hydrationPromise;
+
+        hydrationPromise = (async () => {
+          try {
+            await persistencePromise;
+            const stored = await AsyncStorage.getItem(OUTBOX_STORAGE_KEY);
+            if (stored) {
+              const parsed = JSON.parse(stored);
+              const storedQueue: PendingSwipe[] = Array.isArray(parsed)
+                ? parsed
+                : parsed.state?.pendingSwipes ?? [];
+              set((state) => ({
+                pendingSwipes: storedQueue.reduce(
+                  (queue, swipe) => enqueueSwipe(queue, swipe),
+                  state.pendingSwipes
+                ),
+              }));
+            }
+          } catch (err) {
+            if (__DEV__) console.warn('Failed to restore swipe outbox:', err);
+          } finally {
+            set({ isOutboxHydrated: true });
+          }
+        })().finally(() => {
+          hydrationPromise = null;
+        });
+
+        return hydrationPromise;
+      },
+
+      loadMovies: async (cycle, genreIds, languages, userId) => {
+        const requestId = ++activeFeedRequest;
+        set({ isLoading: true, loadError: null });
+        try {
+          const { preferredGenres, preferredLanguages, feedCycle } = get();
+          const genres = genreIds ?? preferredGenres;
+          const langs = languages ?? preferredLanguages;
+          const currentCycle = cycle ?? feedCycle;
+
+          const allMovies = await fetchFeedBatch(genres, langs, currentCycle);
+          if (requestId !== activeFeedRequest) return;
+
+          const allIds = allMovies.map((m) => m.id);
+          let unswipedIds = allIds;
+          if (allIds.length > 0) {
+            const { data, error } = await supabase.rpc('filter_unswiped_movie_ids', {
+              p_movie_ids: allIds,
+            });
+            if (error) throw error;
+            unswipedIds = data ?? allIds;
+          }
+          if (requestId !== activeFeedRequest) return;
+
+          const unswipedSet = new Set<number>(unswipedIds);
+
+          set((state) => {
+            const pendingIds = new Set(
+              state.pendingSwipes
+                .filter((swipe) => !userId || swipe.userId === userId)
+                .map((swipe) => swipe.movieId)
+            );
+            const existingIds = new Set(state.movies.map((movie) => movie.id));
+            const newMovies = allMovies.filter(
+              (movie) =>
+                unswipedSet.has(movie.id) &&
+                !state.sessionSwipedIds.has(movie.id) &&
+                !pendingIds.has(movie.id) &&
+                (currentCycle === 0 || !existingIds.has(movie.id))
+            );
+
+            return {
+              movies: currentCycle === 0 ? newMovies : [...state.movies, ...newMovies],
+              feedCycle: currentCycle + 1,
+              isLoading: false,
+              hasLoaded: true,
+            };
+          });
+        } catch (err: any) {
+          if (requestId !== activeFeedRequest) return;
+          set((state) => ({
+            movies: cycle === 0 || (cycle === undefined && state.feedCycle === 0)
+              ? []
+              : state.movies,
+            isLoading: false,
+            hasLoaded: true,
+            loadError: err?.message ?? 'Failed to load movies',
+          }));
+        }
+      },
+
+      recordSwipe: async (userId, movieId, liked) => {
+        const state = get();
+        const currentMovie = state.movies[state.currentIndex];
+        if (
+          state.sessionSwipedIds.has(movieId) ||
+          state.pendingSwipes.some(
+            (swipe) => swipe.userId === userId && swipe.movieId === movieId
+          ) ||
+          currentMovie?.id !== movieId
+        ) {
+          return 'duplicate';
+        }
+
+        const nextIndex = state.currentIndex + 1;
+        const newLiked = liked
+          ? new Set([...state.likedMovieIds, movieId])
+          : state.likedMovieIds;
+        const newSwiped = new Set([...state.sessionSwipedIds, movieId]);
+
+        set({ currentIndex: nextIndex, likedMovieIds: newLiked, sessionSwipedIds: newSwiped });
+
+        const remaining = state.movies.length - nextIndex;
+        if (remaining <= PREFETCH_THRESHOLD && !state.isLoading) {
+          void get().loadMovies(undefined, undefined, undefined, userId);
+        }
+
+        void get().flushPendingSwipes(userId);
+
+        const swipe = { userId, movieId, liked };
+        if (await saveSwipe(swipe)) return 'saved';
+
+        set((current) => ({ pendingSwipes: enqueueSwipe(current.pendingSwipes, swipe) }));
+        persistPendingSwipes(get().pendingSwipes);
+        return 'queued';
+      },
+
+      flushPendingSwipes: async (userId) => {
+        if (flushPromise) return flushPromise;
+
+        const snapshot = get().pendingSwipes.filter(
+          (swipe) => !userId || swipe.userId === userId
+        );
+        if (snapshot.length === 0) return;
+
+        flushPromise = (async () => {
+          const completed = new Set<PendingSwipe>();
+          for (const swipe of snapshot) {
+            if (!(await saveSwipe(swipe))) break;
+            completed.add(swipe);
+          }
+
+          if (completed.size > 0) {
+            set((state) => ({
+              pendingSwipes: state.pendingSwipes.filter((swipe) => !completed.has(swipe)),
+            }));
+            persistPendingSwipes(get().pendingSwipes);
+          }
+        })().finally(() => {
+          flushPromise = null;
+        });
+
+        return flushPromise;
+      },
+
+      reset: () => {
+        activeFeedRequest += 1;
+        set({
+          movies: [],
+          currentIndex: 0,
+          feedCycle: 0,
+          isLoading: false,
+          loadError: null,
+          hasLoaded: false,
+          likedMovieIds: new Set(),
+          sessionSwipedIds: new Set(),
+        });
+      },
+    }));

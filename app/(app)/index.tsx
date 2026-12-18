@@ -6,7 +6,6 @@ import {
   TouchableOpacity,
   ScrollView,
   RefreshControl,
-  Dimensions,
   Platform,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -15,6 +14,7 @@ import * as Haptics from 'expo-haptics';
 
 import { MovieCard } from '../../src/components/MovieCard';
 import { SwipeableCard } from '../../src/components/SwipeableCard';
+import type { SwipeableCardHandle } from '../../src/components/SwipeableCard';
 import { SharePrompt } from '../../src/components/SharePrompt';
 import { useAuthStore } from '../../src/stores/authStore';
 import { useSwipeStore } from '../../src/stores/swipeStore';
@@ -25,8 +25,6 @@ import { MatchToast } from '../../src/components/MatchToast';
 import { SwipeTutorial } from '../../src/components/SwipeTutorial';
 import { SkeletonCard } from '../../src/components/SkeletonCard';
 import { GENRE_MAP } from '../../src/types/tmdb';
-
-const { width } = Dimensions.get('window');
 
 const LANGUAGE_MAP: Record<string, string> = {
   en: 'English', es: 'Spanish', fr: 'French', de: 'German', it: 'Italian',
@@ -44,11 +42,14 @@ export default function HomeSwipeScreen() {
   const profile = useAuthStore((s) => s.profile);
   const user = useAuthStore((s) => s.user);
   const scrollRef = useRef<ScrollView>(null);
+  const swipeRef = useRef<SwipeableCardHandle>(null);
+  const swipeErrorTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const movies = useSwipeStore((s) => s.movies);
   const currentIndex = useSwipeStore((s) => s.currentIndex);
   const isLoading = useSwipeStore((s) => s.isLoading);
   const loadError = useSwipeStore((s) => s.loadError);
+  const hasLoaded = useSwipeStore((s) => s.hasLoaded);
   const loadMovies = useSwipeStore((s) => s.loadMovies);
   const recordSwipe = useSwipeStore((s) => s.recordSwipe);
 
@@ -77,21 +78,34 @@ export default function HomeSwipeScreen() {
 
   // Load movies with user preferences on mount
   useEffect(() => {
-    if (!user) return;
-    const genres = profile?.preferred_genres ?? [];
-    const languages = profile?.preferred_languages ?? [];
-    useSwipeStore.getState().reset();
-    setPreferences(genres, languages);
-    // Server-side dedup: loadMovies calls filter_unswiped_movie_ids RPC
-    loadMovies(0, genres, languages);
-    fetchPendingCount();
-    // Flush any offline-queued swipes
-    useSwipeStore.getState().flushPendingSwipes();
-    // Show tutorial on first launch
-    AsyncStorage.getItem('@mm_tutorial_seen').then((seen) => {
-      if (!seen) setShowTutorial(true);
-    });
-  }, []);
+    let active = true;
+
+    async function initialize() {
+      if (!user) return;
+      await useSwipeStore.getState().hydratePendingSwipes();
+      if (!active) return;
+
+      const genres = profile?.preferred_genres ?? [];
+      const languages = profile?.preferred_languages ?? [];
+      useSwipeStore.getState().reset();
+      setPreferences(genres, languages);
+      // Server-side dedup: loadMovies calls filter_unswiped_movie_ids RPC
+      loadMovies(0, genres, languages, user.id);
+      fetchPendingCount();
+      // Flush any offline-queued swipes
+      void useSwipeStore.getState().flushPendingSwipes(user.id);
+      // Show tutorial on first launch
+      AsyncStorage.getItem('@mm_tutorial_seen').then((seen) => {
+        if (active && !seen) setShowTutorial(true);
+      });
+    }
+
+    void initialize();
+    return () => {
+      active = false;
+      if (swipeErrorTimer.current) clearTimeout(swipeErrorTimer.current);
+    };
+  }, [user?.id]);
 
   const dismissTutorial = useCallback(() => {
     setShowTutorial(false);
@@ -103,9 +117,12 @@ export default function HomeSwipeScreen() {
     const genres = profile?.preferred_genres ?? [];
     const languages = profile?.preferred_languages ?? [];
     useSwipeStore.getState().reset();
-    await loadMovies(0, genres, languages);
+    if (user) {
+      void useSwipeStore.getState().flushPendingSwipes(user.id);
+      await loadMovies(0, genres, languages, user.id);
+    }
     setIsRefreshing(false);
-  }, [profile, loadMovies]);
+  }, [profile, loadMovies, user]);
 
   const handleSwipe = useCallback(
     async (liked: boolean) => {
@@ -113,23 +130,27 @@ export default function HomeSwipeScreen() {
 
       if (showTutorial) dismissTutorial();
 
-      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-
-      const success = await recordSwipe(user.id, currentMovie.id, liked);
-      if (!success && liked) {
-        // Swipe failed but is queued for retry — show subtle notice instead of error
-        setSwipeError('Swipe queued — will sync when online');
-        setTimeout(() => setSwipeError(null), 2000);
-      }
+      void Haptics.impactAsync(
+        liked ? Haptics.ImpactFeedbackStyle.Medium : Haptics.ImpactFeedbackStyle.Light
+      );
 
       // Reset scroll to top for next card
       scrollRef.current?.scrollTo({ y: 0, animated: false });
+
+      const result = await recordSwipe(user.id, currentMovie.id, liked);
+      if (result === 'queued') {
+        setSwipeError('Saved on this device — sync pending');
+        if (swipeErrorTimer.current) clearTimeout(swipeErrorTimer.current);
+        swipeErrorTimer.current = setTimeout(() => setSwipeError(null), 2000);
+      }
     },
     [user, currentMovie, recordSwipe, showTutorial, dismissTutorial]
   );
 
+  const dismissMatch = useCallback(() => setRecentMatch(null), [setRecentMatch]);
+
   // Loading movies — show skeleton card instead of spinner
-  if (movies.length === 0 && isLoading) {
+  if ((movies.length === 0 || currentIndex >= movies.length) && (isLoading || !hasLoaded)) {
     return (
       <View style={styles.container}>
         <View style={styles.header}>
@@ -156,7 +177,7 @@ export default function HomeSwipeScreen() {
               const genres = profile?.preferred_genres ?? [];
               const languages = profile?.preferred_languages ?? [];
               useSwipeStore.getState().reset();
-              loadMovies(0, genres, languages);
+              if (user) loadMovies(0, genres, languages, user.id);
             }}
           >
             <Text style={styles.retryButtonText}>Try Again</Text>
@@ -167,7 +188,7 @@ export default function HomeSwipeScreen() {
   }
 
   // All movies swiped
-  const allSwiped = movies.length > 0 && currentIndex >= movies.length && !isLoading;
+  const allSwiped = hasLoaded && currentIndex >= movies.length && !isLoading;
 
   if (allSwiped) {
     return (
@@ -191,9 +212,13 @@ export default function HomeSwipeScreen() {
         </View>
         <View style={styles.emptyState}>
           <Text style={styles.emptyEmoji}>🍿</Text>
-          <Text style={styles.emptyTitle}>You've seen them all!</Text>
+          <Text style={styles.emptyTitle}>
+            {movies.length === 0 ? 'No movies found' : "You've seen them all!"}
+          </Text>
           <Text style={styles.emptySubtitle}>
-            Check back later for fresh picks, or adjust your preferences to discover more movies.
+            {movies.length === 0
+              ? 'Try refreshing or adjusting your preferences to discover more movies.'
+              : 'Check back later for fresh picks, or adjust your preferences to discover more movies.'}
           </Text>
           {pendingSwipeCount > 0 && (
             <Text style={styles.pendingSyncText}>
@@ -256,7 +281,7 @@ export default function HomeSwipeScreen() {
       </View>
 
       {/* Swipe card */}
-      <SwipeableCard key={currentIndex} onSwipe={handleSwipe}>
+      <SwipeableCard ref={swipeRef} key={currentIndex} onSwipe={handleSwipe}>
         <ScrollView
           ref={scrollRef}
           style={styles.scrollView}
@@ -321,14 +346,20 @@ export default function HomeSwipeScreen() {
       <View style={styles.buttonsContainer}>
         <TouchableOpacity
           style={[styles.actionButton, styles.nopeButton]}
-          onPress={() => handleSwipe(false)}
+          onPress={() => swipeRef.current?.swipe(false)}
+          disabled={!currentMovie}
+          accessibilityRole="button"
+          accessibilityLabel="Pass on this movie"
         >
           <Text style={styles.buttonEmoji}>✕</Text>
         </TouchableOpacity>
 
         <TouchableOpacity
           style={[styles.actionButton, styles.likeButton]}
-          onPress={() => handleSwipe(true)}
+          onPress={() => swipeRef.current?.swipe(true)}
+          disabled={!currentMovie}
+          accessibilityRole="button"
+          accessibilityLabel="Like this movie"
         >
           <Text style={styles.buttonEmoji}>♥</Text>
         </TouchableOpacity>
@@ -344,7 +375,7 @@ export default function HomeSwipeScreen() {
       {recentMatchMovieId && (
         <MatchToast
           movieTitle={matchedMovie?.title ?? 'a movie'}
-          onDismiss={() => setRecentMatch(null)}
+          onDismiss={dismissMatch}
         />
       )}
 

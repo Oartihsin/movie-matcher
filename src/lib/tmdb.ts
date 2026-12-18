@@ -6,20 +6,60 @@ import type { TMDBMovie, TMDBResponse } from '../types/tmdb';
 
 async function getAuthHeader(): Promise<string> {
   const { data: { session } } = await getSupabase().auth.getSession();
-  return `Bearer ${session?.access_token ?? SUPABASE_ANON_KEY}`;
+  if (!session?.access_token) {
+    throw new Error('Your session has expired. Sign in again to load movies.');
+  }
+  return `Bearer ${session.access_token}`;
+}
+
+const REQUEST_TIMEOUT_MS = 10_000;
+const RETRY_DELAY_MS = 250;
+
+class TmdbProxyError extends Error {
+  constructor(public status: number) {
+    super(`TMDB proxy error: ${status}`);
+    this.name = 'TmdbProxyError';
+  }
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 async function tmdbFetch(path: string, params: Record<string, string>): Promise<any> {
   const qs = new URLSearchParams({ path, ...params }).toString();
   const auth = await getAuthHeader();
-  const res = await fetch(`${TMDB_PROXY_URL}?${qs}`, {
-    headers: {
-      Authorization: auth,
-      apikey: SUPABASE_ANON_KEY,
-    },
-  });
-  if (!res.ok) throw new Error(`TMDB proxy error: ${res.status}`);
-  return res.json();
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+
+    try {
+      const res = await fetch(`${TMDB_PROXY_URL}?${qs}`, {
+        headers: {
+          Authorization: auth,
+          apikey: SUPABASE_ANON_KEY,
+        },
+        signal: controller.signal,
+      });
+      if (!res.ok) throw new TmdbProxyError(res.status);
+      return await res.json();
+    } catch (err: any) {
+      const canRetry = attempt === 0 && !(err instanceof TmdbProxyError && err.status < 500);
+      if (canRetry) {
+        await delay(RETRY_DELAY_MS);
+        continue;
+      }
+      if (err?.name === 'AbortError') {
+        throw new Error('Movie service timed out. Check your connection and try again.');
+      }
+      throw err;
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  throw new Error('Movie service is unavailable. Try again.');
 }
 
 // ─── Public API ───────────────────────────────────────────────────────────────

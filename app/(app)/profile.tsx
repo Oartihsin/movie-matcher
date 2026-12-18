@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   View,
   Text,
@@ -114,6 +114,12 @@ export default function ProfileScreen() {
   const [saveError, setSaveError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [saved, setSaved] = useState(false);
+
+  useEffect(() => {
+    setDisplayName(profile?.display_name ?? '');
+    setSelectedGenres(profile?.preferred_genres ?? []);
+    setSelectedLanguages(profile?.preferred_languages ?? ['en']);
+  }, [profile?.id]);
 
   const isDirty =
     displayName !== (profile?.display_name ?? '') ||

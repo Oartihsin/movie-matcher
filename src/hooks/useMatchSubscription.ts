@@ -14,6 +14,11 @@ export function useMatchSubscription() {
   const setRecentMatch = useMatchStore((s) => s.setRecentMatch);
   const fetchMatchCounts = useMatchStore((s) => s.fetchMatchCounts);
   const connections = useConnectionStore((s) => s.connections);
+  const fetchConnections = useConnectionStore((s) => s.fetchConnections);
+
+  useEffect(() => {
+    if (user) void fetchConnections();
+  }, [user?.id, fetchConnections]);
 
   const acceptedIds = useMemo(
     () => connections.filter((c) => c.status === 'accepted').map((c) => c.id),

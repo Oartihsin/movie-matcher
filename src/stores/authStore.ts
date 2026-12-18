@@ -11,7 +11,7 @@ interface AuthState {
   isAuthenticated: boolean;
   isProfileComplete: boolean;
 
-  setSession: (session: Session | null) => void;
+  setSession: (session: Session | null, initializing?: boolean) => void;
   setProfile: (profile: Profile | null) => void;
   fetchProfile: () => Promise<Profile | null>;
   clearAuth: () => void;
@@ -25,12 +25,12 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   isAuthenticated: false,
   isProfileComplete: false,
 
-  setSession: (session) =>
+  setSession: (session, initializing = false) =>
     set({
       session,
       user: session?.user ?? null,
       isAuthenticated: !!session?.user,
-      loading: false,
+      loading: initializing && !!session?.user,
     }),
 
   setProfile: (profile) =>
@@ -41,7 +41,10 @@ export const useAuthStore = create<AuthState>((set, get) => ({
 
   fetchProfile: async () => {
     const { user } = get();
-    if (!user) return null;
+    if (!user) {
+      set({ loading: false });
+      return null;
+    }
 
     const { data, error } = await supabase
       .from('profiles')
@@ -51,6 +54,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
 
     if (error) {
       if (__DEV__) console.error('Failed to fetch profile:', error);
+      set({ loading: false });
       return null;
     }
 
@@ -58,6 +62,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     set({
       profile,
       isProfileComplete: !!profile && !profile.username.startsWith('user_'),
+      loading: false,
     });
     return profile;
   },

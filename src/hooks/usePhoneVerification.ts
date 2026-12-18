@@ -6,28 +6,42 @@ export function usePhoneVerification() {
   const [error, setError] = useState<string | null>(null);
   const [codeSent, setCodeSent] = useState(false);
 
-  function withTimeout<T>(promise: Promise<T>, ms: number, msg: string): Promise<T> {
-    return Promise.race([
-      promise,
-      new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error(msg)), ms)
-      ),
-    ]);
+  async function withTimeout<T>(promise: Promise<T>, ms: number, msg: string): Promise<T> {
+    let timeout: ReturnType<typeof setTimeout>;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise<never>((_, reject) => {
+          timeout = setTimeout(() => reject(new Error(msg)), ms);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timeout!);
+    }
   }
 
   async function sendOTP(phone: string) {
     setLoading(true);
     setError(null);
     try {
-      const { error: otpError } = await withTimeout(
+      const { data, error: otpError } = await withTimeout(
         supabase.auth.updateUser({ phone }),
         10000,
         'Request timed out. Check your connection.'
       );
       if (otpError) throw otpError;
+
+      const confirmedPhone = data.user?.phone?.replace(/\D/g, '');
+      if (data.user?.phone_confirmed_at && confirmedPhone === phone.replace(/\D/g, '')) {
+        setCodeSent(false);
+        return 'verified';
+      }
+
       setCodeSent(true);
+      return 'sent';
     } catch (err: any) {
       setError(err.message ?? 'Failed to send OTP');
+      return false;
     } finally {
       setLoading(false);
     }

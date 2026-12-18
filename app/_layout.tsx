@@ -1,9 +1,9 @@
 import { useFonts } from 'expo-font';
-import { Slot, useRouter, useSegments } from 'expo-router';
+import { Redirect, Slot, useSegments } from 'expo-router';
 import * as SplashScreen from 'expo-splash-screen';
 import { useEffect } from 'react';
 import { StatusBar } from 'expo-status-bar';
-import { View, StyleSheet, Platform } from 'react-native';
+import { ActivityIndicator, View, StyleSheet, Platform } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import 'react-native-reanimated';
 
@@ -19,7 +19,6 @@ export default function RootLayout() {
   });
   const { isAuthenticated, isProfileComplete, loading } = useAuth();
   const segments = useSegments();
-  const router = useRouter();
 
   useEffect(() => {
     if (fontError) throw fontError;
@@ -31,37 +30,28 @@ export default function RootLayout() {
     }
   }, [loaded]);
 
-  // Auth-based routing
-  useEffect(() => {
-    if (!loaded || loading) return;
-
-    const inAuthGroup = segments[0] === '(auth)';
-    const inAppGroup = segments[0] === '(app)';
-
-    if (!isAuthenticated) {
-      // Not logged in → go to login
-      if (!inAuthGroup) {
-        router.replace('/(auth)/login');
-      }
-    } else if (!isProfileComplete) {
-      // Logged in but no profile → go to onboarding
-      if (segments[1] !== 'onboarding') {
-        router.replace('/(auth)/onboarding');
-      }
-    } else {
-      // Fully set up → go to app
-      if (!inAppGroup) {
-        router.replace('/(app)');
-      }
-    }
-  }, [loaded, loading, isAuthenticated, isProfileComplete, segments]);
-
   if (!loaded) return null;
 
+  const inAuthGroup = segments[0] === '(auth)';
+
+  if (!loading && !isAuthenticated && !inAuthGroup) {
+    return <Redirect href="/(auth)/login" />;
+  }
+  if (!loading && isAuthenticated && !isProfileComplete && !segments.some((segment) => segment === 'onboarding')) {
+    return <Redirect href="/(auth)/onboarding" />;
+  }
+  if (!loading && isAuthenticated && isProfileComplete && inAuthGroup) {
+    return <Redirect href="/" />;
+  }
   const content = (
     <GestureHandlerRootView style={{ flex: 1 }}>
       <StatusBar style="light" />
       <Slot />
+      {loading && (
+        <View style={styles.loadingOverlay}>
+          <ActivityIndicator color="#e94560" size="large" />
+        </View>
+      )}
     </GestureHandlerRootView>
   );
 
@@ -82,6 +72,13 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: '#0c0a09',
     alignItems: 'center',
+  },
+  loadingOverlay: {
+    ...StyleSheet.absoluteFillObject,
+    backgroundColor: '#1c1917',
+    justifyContent: 'center',
+    alignItems: 'center',
+    zIndex: 1000,
   },
   webInner: {
     flex: 1,

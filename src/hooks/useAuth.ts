@@ -22,7 +22,7 @@ export function useAuth() {
   useEffect(() => {
     // Get initial session
     supabase.auth.getSession().then(({ data: { session } }) => {
-      setSession(session);
+      setSession(session, true);
       if (session?.user) {
         fetchProfile();
       }
@@ -31,8 +31,12 @@ export function useAuth() {
     // Subscribe to auth changes
     const {
       data: { subscription },
-    } = supabase.auth.onAuthStateChange((_event, session) => {
-      setSession(session);
+    } = supabase.auth.onAuthStateChange((event, session) => {
+      if (event === 'INITIAL_SESSION') return;
+
+      const needsInitialization =
+        event === 'SIGNED_IN' && !useAuthStore.getState().isAuthenticated;
+      setSession(session, needsInitialization);
       if (session?.user) {
         fetchProfile();
       } else {

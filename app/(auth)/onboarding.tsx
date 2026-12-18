@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import {
   View,
   Text,
@@ -57,14 +57,14 @@ export default function OnboardingScreen() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [usernameAvailable, setUsernameAvailable] = useState<boolean | null>(null);
+  const usernameRequest = useRef(0);
 
   // Step 1: Send OTP
   async function handleSendOTP() {
     if (!phone) return;
-    await sendOTP(phone);
-    if (!otpError) {
-      setStep('otp');
-    }
+    const result = await sendOTP(phone);
+    if (result === 'verified') setStep('profile');
+    if (result === 'sent') setStep('otp');
   }
 
   // Step 2: Verify OTP
@@ -78,14 +78,23 @@ export default function OnboardingScreen() {
 
   // Check username availability
   async function checkUsername(value: string) {
+    const requestId = ++usernameRequest.current;
     setUsername(value);
     setUsernameAvailable(null);
+    setError(null);
     if (value.length < 3) return;
 
-    const { data } = await supabase.rpc('is_username_available', {
-      p_username: value,
-    });
-    setUsernameAvailable(!!data);
+    try {
+      const { data, error: checkError } = await supabase.rpc('is_username_available', {
+        p_username: value,
+      });
+      if (checkError) throw checkError;
+      if (requestId === usernameRequest.current) setUsernameAvailable(!!data);
+    } catch {
+      if (requestId === usernameRequest.current) {
+        setError('Could not check this username. Check your connection and try again.');
+      }
+    }
   }
 
   // Step 3: Set username + display name
@@ -271,6 +280,8 @@ export default function OnboardingScreen() {
             onChangeText={setDisplayName}
             autoCapitalize="words"
           />
+
+          {error && <Text style={styles.error}>{error}</Text>}
 
           <TouchableOpacity
             style={[

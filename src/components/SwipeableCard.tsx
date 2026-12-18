@@ -1,5 +1,5 @@
-import { useCallback } from 'react';
-import { Dimensions, StyleSheet } from 'react-native';
+import { forwardRef, useCallback, useImperativeHandle } from 'react';
+import { StyleSheet, useWindowDimensions } from 'react-native';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import Animated, {
   useSharedValue,
@@ -9,120 +9,133 @@ import Animated, {
   runOnJS,
   interpolate,
   Extrapolation,
+  Easing,
+  FadeIn,
 } from 'react-native-reanimated';
-
-const { width } = Dimensions.get('window');
-const SWIPE_THRESHOLD = 120;
-const SWIPE_OUT_X = width * 1.5;
+import { getSwipeExitDuration, resolveSwipeDirection } from '../lib/swipe-physics';
 
 interface Props {
   onSwipe: (liked: boolean) => void;
   children: React.ReactNode;
 }
 
-export function SwipeableCard({ onSwipe, children }: Props) {
-  const translateX = useSharedValue(0);
-  const isAnimatingOut = useSharedValue(false);
+export interface SwipeableCardHandle {
+  swipe: (liked: boolean) => void;
+}
 
-  const triggerSwipe = useCallback(
-    (liked: boolean) => {
-      onSwipe(liked);
-    },
-    [onSwipe]
-  );
+export const SwipeableCard = forwardRef<SwipeableCardHandle, Props>(
+  function SwipeableCard({ onSwipe, children }, ref) {
+    const { width } = useWindowDimensions();
+    const swipeThreshold = Math.min(120, width * 0.3);
+    const swipeOutX = width * 1.5;
+    const translateX = useSharedValue(0);
+    const translateY = useSharedValue(0);
+    const isAnimatingOut = useSharedValue(false);
 
-  const panGesture = Gesture.Pan()
-    .activeOffsetX([-20, 20])
-    .failOffsetY([-15, 15])
-    .onUpdate((e) => {
-      if (!isAnimatingOut.value) {
-        translateX.value = e.translationX;
-      }
-    })
-    .onEnd((e) => {
+    const triggerSwipe = useCallback(
+      (liked: boolean) => {
+        onSwipe(liked);
+      },
+      [onSwipe]
+    );
+
+    const animateOut = (liked: boolean, velocityX = 0) => {
+      'worklet';
       if (isAnimatingOut.value) return;
+      isAnimatingOut.value = true;
+      translateX.value = withTiming(
+        liked ? swipeOutX : -swipeOutX,
+        {
+          duration: getSwipeExitDuration(velocityX),
+          easing: Easing.out(Easing.cubic),
+        },
+        (finished) => {
+          if (finished) runOnJS(triggerSwipe)(liked);
+        }
+      );
+    };
 
-      if (Math.abs(e.translationX) > SWIPE_THRESHOLD) {
-        const liked = e.translationX > 0;
-        isAnimatingOut.value = true;
-        translateX.value = withTiming(
-          liked ? SWIPE_OUT_X : -SWIPE_OUT_X,
-          { duration: 300 },
-          () => {
-            runOnJS(triggerSwipe)(liked);
-          }
+    useImperativeHandle(ref, () => ({ swipe: animateOut }), [swipeOutX, triggerSwipe]);
+
+    const panGesture = Gesture.Pan()
+      .activeOffsetX([-16, 16])
+      .failOffsetY([-12, 12])
+      .onUpdate((event) => {
+        if (!isAnimatingOut.value) {
+          translateX.value = event.translationX;
+          translateY.value = event.translationY * 0.15;
+        }
+      })
+      .onEnd((event) => {
+        const direction = resolveSwipeDirection(
+          event.translationX,
+          event.velocityX,
+          swipeThreshold
         );
-      } else {
-        translateX.value = withSpring(0, { damping: 15, stiffness: 200 });
-      }
+        if (direction !== 0) animateOut(direction === 1, event.velocityX);
+      })
+      .onFinalize(() => {
+        if (!isAnimatingOut.value) {
+          translateX.value = withSpring(0, { damping: 18, stiffness: 220 });
+          translateY.value = withSpring(0, { damping: 18, stiffness: 220 });
+        }
+      });
+
+    const cardStyle = useAnimatedStyle(() => {
+      const rotate = interpolate(
+        translateX.value,
+        [-width, 0, width],
+        [-8, 0, 8],
+        Extrapolation.CLAMP
+      );
+      return {
+        transform: [
+          { translateX: translateX.value },
+          { translateY: translateY.value },
+          { rotate: `${rotate}deg` },
+        ],
+      };
     });
 
-  const cardStyle = useAnimatedStyle(() => {
-    const rotate = interpolate(
-      translateX.value,
-      [-width, 0, width],
-      [-8, 0, 8],
-      Extrapolation.CLAMP
+    const likeStyle = useAnimatedStyle(() => ({
+      opacity: interpolate(
+        translateX.value,
+        [0, swipeThreshold],
+        [0, 1],
+        Extrapolation.CLAMP
+      ),
+    }));
+
+    const nopeStyle = useAnimatedStyle(() => ({
+      opacity: interpolate(
+        translateX.value,
+        [-swipeThreshold, 0],
+        [1, 0],
+        Extrapolation.CLAMP
+      ),
+    }));
+
+    return (
+      <GestureDetector gesture={panGesture}>
+        <Animated.View entering={FadeIn.duration(160)} style={[styles.container, cardStyle]}>
+          <Animated.View pointerEvents="none" style={[styles.overlayLabel, styles.likeLabel, likeStyle]}>
+            <Animated.Text style={[styles.overlayText, styles.likeText]}>
+              LIKE
+            </Animated.Text>
+          </Animated.View>
+
+          <Animated.View pointerEvents="none" style={[styles.overlayLabel, styles.nopeLabel, nopeStyle]}>
+            <Animated.Text style={[styles.overlayText, styles.nopeText]}>
+              NOPE
+            </Animated.Text>
+          </Animated.View>
+
+          {children}
+        </Animated.View>
+      </GestureDetector>
     );
-    return {
-      transform: [
-        { translateX: translateX.value },
-        { rotate: `${rotate}deg` },
-      ],
-    };
-  });
-
-  const likeStyle = useAnimatedStyle(() => ({
-    opacity: interpolate(
-      translateX.value,
-      [0, SWIPE_THRESHOLD],
-      [0, 1],
-      Extrapolation.CLAMP
-    ),
-  }));
-
-  const nopeStyle = useAnimatedStyle(() => ({
-    opacity: interpolate(
-      translateX.value,
-      [-SWIPE_THRESHOLD, 0],
-      [1, 0],
-      Extrapolation.CLAMP
-    ),
-  }));
-
-  return (
-    <GestureDetector gesture={panGesture}>
-      <Animated.View style={[styles.container, cardStyle]}>
-        {/* LIKE overlay */}
-        <Animated.View style={[styles.overlayLabel, styles.likeLabel, likeStyle]}>
-          <Animated.Text style={[styles.overlayText, styles.likeText]}>
-            LIKE
-          </Animated.Text>
-        </Animated.View>
-
-        {/* NOPE overlay */}
-        <Animated.View style={[styles.overlayLabel, styles.nopeLabel, nopeStyle]}>
-          <Animated.Text style={[styles.overlayText, styles.nopeText]}>
-            NOPE
-          </Animated.Text>
-        </Animated.View>
-
-        {children}
-      </Animated.View>
-    </GestureDetector>
-  );
-}
-
-// Programmatic swipe for button taps
-export function useSwipeControls(onSwipe: (liked: boolean) => void) {
-  const triggerSwipe = useCallback(
-    (liked: boolean) => {
-      onSwipe(liked);
-    },
-    [onSwipe]
-  );
-  return { triggerSwipe };
-}
+  }
+);
 
 const styles = StyleSheet.create({
   container: {
